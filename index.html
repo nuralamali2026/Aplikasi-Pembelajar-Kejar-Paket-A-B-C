@@ -1882,10 +1882,18 @@ function handleRequest(e) {
             const activeSub = getSubjectInfoById(examScheduleConfig.activeSubjectId);
             const activeDay = examScheduleConfig.activeDay || "Senin";
             const baseUrl = window.location.origin + window.location.pathname;
-            // Sertakan parameter ?sheet= secara otomatis jika Admin sudah menghubungkan Google Spreadsheet
-            const shareUrl = googleSheetWebAppUrl
-                ? `${baseUrl}?sheet=${encodeURIComponent(googleSheetWebAppUrl)}`
-                : baseUrl;
+            // Kemas jadwal & pengaturan sertifikat langsung ke dalam parameter URL (?cfg=...) agar HP siswa langsung berubah seketika
+            const compactCfg = {
+                s: examScheduleConfig,
+                c: certTemplate,
+                g: googleSheetWebAppUrl || ""
+            };
+            const encodedCfg = encodeBase64Unicode(JSON.stringify(compactCfg));
+            const shareParams = new URLSearchParams();
+            if (googleSheetWebAppUrl) shareParams.set("sheet", googleSheetWebAppUrl);
+            shareParams.set("cfg", encodedCfg);
+            const shareUrl = `${baseUrl}?${shareParams.toString()}`;
+
             const jenjangList = activeSub.pakets.join(", ");
             const waText = [
                 `*INFO EVALUASI PEMBELAJARAN*`,
@@ -1911,14 +1919,53 @@ function handleRequest(e) {
             tempArea.select();
             try {
                 document.execCommand("copy");
-                showToast(googleSheetWebAppUrl
-                    ? `Link ujian (terhubung Google Sheet) & jadwal ${activeSub.name} disalin!`
-                    : `Pesan & link ujian ${activeSub.name} berhasil disalin untuk grup WA!`);
+                showToast(`Link WA tersinkronisasi untuk mapel ${activeSub.name} (${activeDay}) berhasil disalin!`);
             } catch (e) {
                 showToast("Gagal menyalin teks otomatis.");
             }
             document.body.removeChild(tempArea);
         };
+
+        function encodeBase64Unicode(str) {
+            try {
+                return btoa(unescape(encodeURIComponent(str)));
+            } catch (e) {
+                return "";
+            }
+        }
+
+        function decodeBase64Unicode(b64) {
+            try {
+                return decodeURIComponent(escape(atob(b64)));
+            } catch (e) {
+                return "";
+            }
+        }
+
+        function applyUrlEmbeddedConfig() {
+            const params = new URLSearchParams(window.location.search);
+            const cfgParam = params.get("cfg");
+            if (!cfgParam) return;
+            try {
+                const jsonStr = decodeBase64Unicode(cfgParam);
+                if (!jsonStr) return;
+                const parsed = JSON.parse(jsonStr);
+                if (parsed.g && parsed.g.startsWith("https://script.google.com/")) {
+                    googleSheetWebAppUrl = parsed.g.trim();
+                    localStorage.setItem(GSHEET_URL_STORAGE_KEY, googleSheetWebAppUrl);
+                }
+                if (parsed.s) {
+                    examScheduleConfig = { ...examScheduleConfig, ...parsed.s };
+                    localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(examScheduleConfig));
+                }
+                if (parsed.c) {
+                    certTemplate = { ...DEFAULT_CERT_TEMPLATE, ...parsed.c };
+                    localStorage.setItem(CERT_TEMPLATE_KEY, JSON.stringify(certTemplate));
+                }
+            } catch (e) {
+                console.error("Gagal membaca parameter cfg URL:", e);
+            }
+        }
 
         // ==================== GOOGLE SPREADSHEET CLOUD SYNC & LIVE MONITOR ====================
         function initGoogleSheetConnection() {
@@ -1980,7 +2027,10 @@ function handleRequest(e) {
             if (!googleSheetWebAppUrl) return;
             const configPayload = {
                 schedule: examScheduleConfig,
-                certTemplate: certTemplate
+                certTemplate: certTemplate,
+                logoDataUrl: pkbmLogoDataUrl || "",
+                principalSigDataUrl: localStorage.getItem(SIG_PRINCIPAL_STORAGE_KEY) || "",
+                examinerSigDataUrl: localStorage.getItem(SIG_EXAMINER_STORAGE_KEY) || ""
             };
             fetch(googleSheetWebAppUrl, {
                 method: "POST",
@@ -2003,6 +2053,23 @@ function handleRequest(e) {
                     if (data.config.certTemplate) {
                         certTemplate = { ...DEFAULT_CERT_TEMPLATE, ...data.config.certTemplate };
                         localStorage.setItem(CERT_TEMPLATE_KEY, JSON.stringify(certTemplate));
+                    }
+                    if (data.config.logoDataUrl) {
+                        pkbmLogoDataUrl = data.config.logoDataUrl;
+                        localStorage.setItem(LOGO_STORAGE_KEY, pkbmLogoDataUrl);
+                        preloadLogoImage(pkbmLogoDataUrl, () => applyLogoToAllSlots());
+                    }
+                    if (data.config.principalSigDataUrl) {
+                        localStorage.setItem(SIG_PRINCIPAL_STORAGE_KEY, data.config.principalSigDataUrl);
+                        const pImg = new Image();
+                        pImg.onload = () => { principalSigImageObj = pImg; };
+                        pImg.src = data.config.principalSigDataUrl;
+                    }
+                    if (data.config.examinerSigDataUrl) {
+                        localStorage.setItem(SIG_EXAMINER_STORAGE_KEY, data.config.examinerSigDataUrl);
+                        const eImg = new Image();
+                        eImg.onload = () => { examinerSigImageObj = eImg; };
+                        eImg.src = data.config.examinerSigDataUrl;
                     }
                     applyOrgBrandingToPage();
                     applyScheduleToStudentPortal();
@@ -2249,7 +2316,8 @@ function handleRequest(e) {
                         preloadLogoImage(compressedDataUrl, () => {
                             applyLogoToAllSlots();
                             if (isTeacherAuthenticated) renderAdminSampleCertificate();
-                            showToast("Logo PKBM Kartika Bhakti berhasil diperbarui!");
+                            pushAdminConfigToGoogleSheet();
+                            showToast("Logo PKBM Kartika Bhakti berhasil diperbarui & disinkronkan!");
                         });
                     } catch (storageErr) {
                         console.error("Storage penuh:", storageErr);
@@ -2269,6 +2337,7 @@ function handleRequest(e) {
             pkbmLogoImageObj = null;
             applyLogoToAllSlots();
             if (isTeacherAuthenticated) renderAdminSampleCertificate();
+            pushAdminConfigToGoogleSheet();
             showToast("Logo dikembalikan ke lambang default PKBM Kartika Bhakti.");
         };
 
@@ -2353,13 +2422,14 @@ function handleRequest(e) {
                         readyImg.onload = () => {
                             if (role === "principal") {
                                 principalSigImageObj = readyImg;
-                                showToast("Tanda tangan Kepala Sekolah berhasil dipasang!");
+                                showToast("Tanda tangan Kepala Sekolah berhasil dipasang & disinkronkan!");
                             } else {
                                 examinerSigImageObj = readyImg;
-                                showToast("Tanda tangan Guru Penguji berhasil dipasang!");
+                                showToast("Tanda tangan Guru Penguji berhasil dipasang & disinkronkan!");
                             }
                             updateSignatureButtonsUI();
                             renderAdminSampleCertificate();
+                            pushAdminConfigToGoogleSheet();
                         };
                         readyImg.src = cleanDataUrl;
                     } catch (err) {
@@ -2385,6 +2455,202 @@ function handleRequest(e) {
             }
             updateSignatureButtonsUI();
             renderAdminSampleCertificate();
+            pushAdminConfigToGoogleSheet();
+        };
+
+        // ==================== LIVE STUDENT PING & CLOUD SYNC HELPERS ====================
+        function sendStudentLivePing() {
+            if (!activeSessionToken || !studentName) return;
+            const totalQ = activeQuizQuestions ? activeQuizQuestions.length : 10;
+            const currentScore = Math.round((correctCount / totalQ) * 100);
+            const payload = {
+                sessionToken: activeSessionToken,
+                name: studentName,
+                subjectName: studentSubjectName,
+                paket: studentPaket,
+                className: studentClass,
+                currentQuestion: Math.min(currentQuestionIndex + 1, totalQ),
+                totalQuestions: totalQ,
+                currentScore: currentScore,
+                lastPing: Date.now()
+            };
+
+            try {
+                const raw = localStorage.getItem(LIVE_LOCAL_STORAGE_KEY);
+                let list = raw ? JSON.parse(raw) : [];
+                if (!Array.isArray(list)) list = [];
+                list = list.filter(item => item.sessionToken !== activeSessionToken && (Date.now() - item.lastPing < 180000));
+                list.push(payload);
+                localStorage.setItem(LIVE_LOCAL_STORAGE_KEY, JSON.stringify(list));
+            } catch (e) {}
+
+            if (googleSheetWebAppUrl) {
+                fetch(googleSheetWebAppUrl, {
+                    method: "POST",
+                    mode: "no-cors",
+                    headers: { "Content-Type": "text/plain;charset=utf-8" },
+                    body: JSON.stringify({ action: "ping", data: payload })
+                }).catch(() => {});
+            }
+        }
+
+        function sendSubmissionToGoogleSheet(record) {
+            try {
+                const raw = localStorage.getItem(LIVE_LOCAL_STORAGE_KEY);
+                let list = raw ? JSON.parse(raw) : [];
+                if (Array.isArray(list)) {
+                    list = list.filter(item => item.sessionToken !== record.sessionToken);
+                    localStorage.setItem(LIVE_LOCAL_STORAGE_KEY, JSON.stringify(list));
+                }
+            } catch (e) {}
+
+            if (!googleSheetWebAppUrl) return;
+            fetch(googleSheetWebAppUrl, {
+                method: "POST",
+                mode: "no-cors",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({ action: "submit", data: record })
+            }).catch(err => console.error("Gagal mengirim hasil ujian ke Google Sheet:", err));
+        }
+
+        window.syncFromGoogleSheet = async function(manualNotify = false) {
+            // Load local active sessions first
+            try {
+                const rawLocal = localStorage.getItem(LIVE_LOCAL_STORAGE_KEY);
+                const parsedLocal = rawLocal ? JSON.parse(rawLocal) : [];
+                liveActiveStudents = Array.isArray(parsedLocal)
+                    ? parsedLocal.filter(item => Date.now() - (item.lastPing || 0) < 180000)
+                    : [];
+            } catch (e) {
+                liveActiveStudents = [];
+            }
+
+            if (!googleSheetWebAppUrl) {
+                renderLiveActiveStudents();
+                if (manualNotify) showToast("Mode lokal aktif (URL Google Sheet belum diisi).");
+                return;
+            }
+
+            try {
+                const res = await fetch(`${googleSheetWebAppUrl}?action=fetch&t=${Date.now()}`);
+                const data = await res.json();
+                if (data && data.ok) {
+                    if (Array.isArray(data.live)) {
+                        const merged = [...data.live];
+                        liveActiveStudents.forEach(loc => {
+                            if (!merged.some(m => m.sessionToken === loc.sessionToken)) {
+                                merged.push(loc);
+                            }
+                        });
+                        liveActiveStudents = merged;
+                    }
+                    if (Array.isArray(data.results)) {
+                        const mergedResults = [...data.results];
+                        submissions.forEach(localRec => {
+                            if (!mergedResults.some(r => String(r.id) === String(localRec.id))) {
+                                mergedResults.push(localRec);
+                            }
+                        });
+                        submissions = mergedResults;
+                        persistSubmissions();
+                        refreshAdminMetricsAndTableOnly();
+                    }
+                    const lastUpd = document.getElementById("live-last-updated");
+                    if (lastUpd) {
+                        const nowStr = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+                        lastUpd.textContent = `Tersinkronisasi pukul ${nowStr}`;
+                    }
+                    if (manualNotify) showToast("Data live & nilai berhasil diperbarui dari Google Spreadsheet!");
+                }
+            } catch (err) {
+                console.error("Gagal membaca data dari Google Sheet:", err);
+                if (manualNotify) showToast("Gagal terhubung ke Google Sheet. Periksa izin akses Web App (Anyone).");
+            }
+            renderLiveActiveStudents();
+        };
+
+        function renderLiveActiveStudents() {
+            const countEl = document.getElementById("live-active-count");
+            const gridEl = document.getElementById("live-active-students-grid");
+            if (countEl) countEl.textContent = String(liveActiveStudents.length);
+            if (!gridEl) return;
+
+            if (liveActiveStudents.length === 0) {
+                gridEl.innerHTML = `
+                    <div class="col-span-full text-center py-5 text-xs text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                        Belum ada siswa yang terdeteksi sedang mengerjakan ujian saat ini.
+                    </div>
+                `;
+                return;
+            }
+
+            gridEl.innerHTML = liveActiveStudents.map(st => {
+                const qNow = Number(st.currentQuestion) || 1;
+                const qTot = Number(st.totalQuestions) || 10;
+                const pct = Math.min(100, Math.round((qNow / qTot) * 100));
+                return `
+                    <div class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 flex flex-col justify-between gap-2">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <p class="font-bold text-xs sm:text-sm text-slate-900 truncate">${escapeHtml(st.name)}</p>
+                                <p class="text-[11px] font-semibold text-indigo-700 truncate">${escapeHtml(st.subjectName || "-")} • ${escapeHtml(st.paket || "")} (${escapeHtml(st.className || "")})</p>
+                            </div>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-600 text-white shrink-0">
+                                Soal ${qNow}/${qTot}
+                            </span>
+                        </div>
+                        <div class="w-full bg-white rounded-full h-1.5 overflow-hidden">
+                            <div class="bg-emerald-500 h-full transition-all duration-300" style="width: ${pct}%"></div>
+                        </div>
+                    </div>
+                `;
+            }).join("");
+        }
+
+        function startAdminLivePolling() {
+            stopAdminLivePolling();
+            syncFromGoogleSheet(false);
+            adminLivePollTimer = setInterval(() => {
+                if (isTeacherAuthenticated) {
+                    syncFromGoogleSheet(false);
+                }
+            }, 8000);
+        }
+
+        function stopAdminLivePolling() {
+            if (adminLivePollTimer) {
+                clearInterval(adminLivePollTimer);
+                adminLivePollTimer = null;
+            }
+        }
+
+        window.toggleAppsScriptGuideModal = function(show) {
+            const modal = document.getElementById("modal-gsheet-guide");
+            if (!modal) return;
+            if (show) {
+                modal.classList.remove("hidden");
+                lucide.createIcons();
+            } else {
+                modal.classList.add("hidden");
+            }
+        };
+
+        window.copyAppsScriptCode = function() {
+            const codeBox = document.getElementById("apps-script-code-box");
+            if (!codeBox) return;
+            const tempArea = document.createElement("textarea");
+            tempArea.value = codeBox.textContent;
+            tempArea.style.position = "fixed";
+            tempArea.style.left = "-9999px";
+            document.body.appendChild(tempArea);
+            tempArea.select();
+            try {
+                document.execCommand("copy");
+                showToast("Kode Google Apps Script berhasil disalin!");
+            } catch (e) {
+                showToast("Gagal menyalin kode.");
+            }
+            document.body.removeChild(tempArea);
         };
 
         // ==================== RENDER MINI MATERI CARDS ====================
@@ -3535,12 +3801,15 @@ function handleRequest(e) {
             loadSubmissions();
             loadCertTemplate();
             loadExamScheduleConfig();
+            applyUrlEmbeddedConfig();
+            applyOrgBrandingToPage();
+            applyScheduleToStudentPortal();
             loadPkbmLogo();
             loadSignatureImages();
             renderPhenomenaCards();
             lucide.createIcons();
 
-            // Ambil jadwal & pengaturan sertifikat terbaru dari Google Sheet agar HP siswa selalu sinkron
+            // Ambil jadwal, logo, TTD & pengaturan sertifikat terbaru dari Google Sheet agar HP siswa selalu sinkron
             fetchSharedConfigForStudent();
 
             // Support direct central admin URL parameter (?admin=1) without exposing button on student link
