@@ -1015,6 +1015,7 @@ function handleRequest(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetHasil = ss.getSheetByName("Hasil_Ujian") || ss.insertSheet("Hasil_Ujian");
   var sheetLive = ss.getSheetByName("Sedang_Mengerjakan") || ss.insertSheet("Sedang_Mengerjakan");
+  var sheetConfig = ss.getSheetByName("Pengaturan_Pusat") || ss.insertSheet("Pengaturan_Pusat");
 
   if (sheetHasil.getLastRow() === 0) {
     sheetHasil.appendRow(["ID", "Waktu", "Nama Lengkap", "Mata Pelajaran", "Kejar Paket", "Kelas", "Skor", "Benar", "Total", "Durasi (dtk)", "Status Kelulusan", "Predikat"]);
@@ -1022,13 +1023,34 @@ function handleRequest(e) {
   if (sheetLive.getLastRow() === 0) {
     sheetLive.appendRow(["SessionToken", "Nama Lengkap", "Mata Pelajaran", "Kejar Paket", "Kelas", "Soal Ke", "Total Soal", "Skor Sementara", "LastPing"]);
   }
+  if (sheetConfig.getLastRow() === 0) {
+    sheetConfig.appendRow(["Key", "ValueJSON", "UpdatedAt"]);
+  }
 
-  var params = (e && e.parameter) ? e.parameter : {};
+  var params = (e &amp;&amp; e.parameter) ? e.parameter : {};
   var body = {};
-  if (e && e.postData && e.postData.contents) {
+  if (e &amp;&amp; e.postData &amp;&amp; e.postData.contents) {
     try { body = JSON.parse(e.postData.contents); } catch (err) {}
   }
   var action = body.action || params.action || "fetch";
+
+  if (action === "saveConfig") {
+    var cfgJson = JSON.stringify(body.data || {});
+    var cRows = sheetConfig.getDataRange().getValues();
+    var cRow = -1;
+    for (var c = 1; c &lt; cRows.length; c++) {
+      if (String(cRows[c][0]) === "MAIN_CONFIG") {
+        cRow = c + 1;
+        break;
+      }
+    }
+    if (cRow &gt; 0) {
+      sheetConfig.getRange(cRow, 1, 1, 3).setValues([["MAIN_CONFIG", cfgJson, new Date().toISOString()]]);
+    } else {
+      sheetConfig.appendRow(["MAIN_CONFIG", cfgJson, new Date().toISOString()]);
+    }
+    return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+  }
 
   if (action === "ping") {
     var d = body.data || {};
@@ -1112,10 +1134,20 @@ function handleRequest(e) {
     });
   }
 
+  var sharedConfig = null;
+  var sCfg = sheetConfig.getDataRange().getValues();
+  for (var n = 1; n &lt; sCfg.length; n++) {
+    if (String(sCfg[n][0]) === "MAIN_CONFIG" &amp;&amp; sCfg[n][1]) {
+      try { sharedConfig = JSON.parse(sCfg[n][1]); } catch (err) {}
+      break;
+    }
+  }
+
   return ContentService.createTextOutput(JSON.stringify({
     ok: true,
     live: liveData,
-    results: resultsData
+    results: resultsData,
+    config: sharedConfig
   })).setMimeType(ContentService.MimeType.JSON);
 }</pre>
             </div>
@@ -1819,6 +1851,7 @@ function handleRequest(e) {
             } catch (e) {
                 console.error("Gagal menyimpan jadwal:", e);
             }
+            pushAdminConfigToGoogleSheet();
 
             const activeSub = getSubjectInfoById(examScheduleConfig.activeSubjectId);
             const activeDay = examScheduleConfig.activeDay || "Senin";
@@ -1938,200 +1971,44 @@ function handleRequest(e) {
             googleSheetWebAppUrl = val;
             localStorage.setItem(GSHEET_URL_STORAGE_KEY, googleSheetWebAppUrl);
             updateGoogleSheetBadgeUI();
-            showToast("Berhasil terhubung! Mengambil data dari Google Spreadsheet...");
+            pushAdminConfigToGoogleSheet();
+            showToast("Berhasil terhubung! Mengambil data & pengaturan dari Google Spreadsheet...");
             syncFromGoogleSheet(true);
         };
 
-        window.toggleAppsScriptGuideModal = function(show) {
-            const modal = document.getElementById("modal-gsheet-guide");
-            if (!modal) return;
-            if (show) modal.classList.remove("hidden");
-            else modal.classList.add("hidden");
-            lucide.createIcons();
-        };
-
-        window.copyAppsScriptCode = function() {
-            const codeEl = document.getElementById("apps-script-code-box");
-            if (!codeEl) return;
-            const temp = document.createElement("textarea");
-            temp.value = codeEl.textContent;
-            temp.style.position = "fixed";
-            temp.style.left = "-9999px";
-            document.body.appendChild(temp);
-            temp.select();
-            try {
-                document.execCommand("copy");
-                showToast("Kode Google Apps Script berhasil disalin!");
-            } catch (e) {
-                showToast("Gagal menyalin kode otomatis.");
-            }
-            document.body.removeChild(temp);
-        };
-
-        function sendStudentLivePing() {
-            if (!activeSessionToken || !studentName) return;
-            const currentScore = Math.round((correctCount / activeQuizQuestions.length) * 100);
-            const payload = {
-                sessionToken: activeSessionToken,
-                name: studentName,
-                subjectName: studentSubjectName,
-                paket: studentPaket,
-                className: studentClass,
-                currentQuestion: currentQuestionIndex + 1,
-                totalQuestions: activeQuizQuestions.length,
-                currentScore: currentScore,
-                lastPing: Date.now()
+        function pushAdminConfigToGoogleSheet() {
+            if (!googleSheetWebAppUrl) return;
+            const configPayload = {
+                schedule: examScheduleConfig,
+                certTemplate: certTemplate
             };
-
-            // Simpan juga di localStorage untuk simulasi/perangkat yang sama
-            try {
-                const rawLive = JSON.parse(localStorage.getItem(LIVE_LOCAL_STORAGE_KEY) || "[]");
-                const filtered = rawLive.filter(item => item.sessionToken !== activeSessionToken && (Date.now() - item.lastPing < 180000));
-                filtered.push(payload);
-                localStorage.setItem(LIVE_LOCAL_STORAGE_KEY, JSON.stringify(filtered));
-            } catch (e) {}
-
-            if (!googleSheetWebAppUrl) return;
             fetch(googleSheetWebAppUrl, {
                 method: "POST",
                 mode: "no-cors",
                 headers: { "Content-Type": "text/plain;charset=utf-8" },
-                body: JSON.stringify({ action: "ping", data: payload })
-            }).catch(() => {});
+                body: JSON.stringify({ action: "saveConfig", data: configPayload })
+            }).catch(err => console.error("Gagal mengirim pengaturan ke Google Sheet:", err));
         }
 
-        function sendSubmissionToGoogleSheet(record) {
-            // Hapus dari daftar live lokal
-            try {
-                const rawLive = JSON.parse(localStorage.getItem(LIVE_LOCAL_STORAGE_KEY) || "[]");
-                const filtered = rawLive.filter(item => item.sessionToken !== record.sessionToken);
-                localStorage.setItem(LIVE_LOCAL_STORAGE_KEY, JSON.stringify(filtered));
-            } catch (e) {}
-
+        async function fetchSharedConfigForStudent() {
             if (!googleSheetWebAppUrl) return;
-            fetch(googleSheetWebAppUrl, {
-                method: "POST",
-                mode: "no-cors",
-                headers: { "Content-Type": "text/plain;charset=utf-8" },
-                body: JSON.stringify({ action: "submit", data: record })
-            }).catch(err => console.error("Gagal mengirim hasil ke Google Sheet:", err));
-        }
-
-        window.syncFromGoogleSheet = async function(manualNotify = false) {
-            if (!isTeacherAuthenticated) return;
-
-            // Gabungkan dengan status live lokal jika ada
-            let localLive = [];
-            try {
-                const raw = JSON.parse(localStorage.getItem(LIVE_LOCAL_STORAGE_KEY) || "[]");
-                localLive = raw.filter(item => Date.now() - item.lastPing < 180000);
-            } catch (e) {}
-
-            if (!googleSheetWebAppUrl) {
-                liveActiveStudents = localLive;
-                renderLiveActiveStudents();
-                if (manualNotify) showToast("Menampilkan data lokal (hubungkan URL Google Sheet untuk sinkronisasi online).");
-                return;
-            }
-
             try {
                 const res = await fetch(`${googleSheetWebAppUrl}?action=fetch&t=${Date.now()}`);
                 const data = await res.json();
-                if (data && data.ok) {
-                    const remoteLive = Array.isArray(data.live) ? data.live : [];
-                    const mergedLiveMap = new Map();
-                    [...localLive, ...remoteLive].forEach(item => {
-                        mergedLiveMap.set(item.sessionToken, item);
-                    });
-                    liveActiveStudents = Array.from(mergedLiveMap.values());
-                    renderLiveActiveStudents();
-
-                    if (Array.isArray(data.results)) {
-                        const existingMap = new Map();
-                        submissions.forEach(s => existingMap.set(String(s.id), s));
-                        data.results.forEach(r => {
-                            const matchedSub = CURRICULUM_SUBJECTS.find(cs => cs.name === r.subjectName);
-                            existingMap.set(String(r.id), {
-                                ...r,
-                                subjectId: r.subjectId || (matchedSub ? matchedSub.id : "bindo")
-                            });
-                        });
-                        submissions = Array.from(existingMap.values());
-                        persistSubmissions();
-                        refreshAdminMetricsAndTableOnly();
+                if (data && data.ok && data.config) {
+                    if (data.config.schedule) {
+                        examScheduleConfig = { ...examScheduleConfig, ...data.config.schedule };
+                        localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(examScheduleConfig));
                     }
-
-                    const updEl = document.getElementById("live-last-updated");
-                    if (updEl) {
-                        const nowStr = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-                        updEl.textContent = `Tersinkronisasi pukul ${nowStr} WIB`;
+                    if (data.config.certTemplate) {
+                        certTemplate = { ...DEFAULT_CERT_TEMPLATE, ...data.config.certTemplate };
+                        localStorage.setItem(CERT_TEMPLATE_KEY, JSON.stringify(certTemplate));
                     }
-                    if (manualNotify) showToast("Data live & nilai terbaru berhasil dimuat dari Google Spreadsheet!");
+                    applyOrgBrandingToPage();
+                    applyScheduleToStudentPortal();
                 }
             } catch (err) {
-                console.error("Gagal sinkronisasi dari Google Sheet:", err);
-                liveActiveStudents = localLive;
-                renderLiveActiveStudents();
-                if (manualNotify) showToast("Gagal mengambil data dari Google Sheet. Periksa izin akses 'Anyone'.");
-            }
-        };
-
-        function renderLiveActiveStudents() {
-            const countEl = document.getElementById("live-active-count");
-            const gridEl = document.getElementById("live-active-students-grid");
-            if (!gridEl) return;
-
-            if (countEl) countEl.textContent = String(liveActiveStudents.length);
-
-            if (liveActiveStudents.length === 0) {
-                gridEl.innerHTML = `
-                    <div class="col-span-full text-center py-5 text-xs text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
-                        Belum ada siswa yang terdeteksi sedang mengerjakan ujian saat ini.
-                    </div>
-                `;
-                return;
-            }
-
-            gridEl.innerHTML = liveActiveStudents.map(st => {
-                const qNow = Number(st.currentQuestion) || 1;
-                const qTot = Number(st.totalQuestions) || 10;
-                const pct = Math.min(100, Math.round((qNow / qTot) * 100));
-                return `
-                    <div class="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
-                        <div class="flex items-start justify-between gap-2">
-                            <div class="min-w-0">
-                                <p class="font-bold text-xs sm:text-sm text-slate-900 truncate">${escapeHtml(st.name)}</p>
-                                <p class="text-[11px] font-semibold text-emerald-800 truncate">${escapeHtml(st.subjectName || "-")}</p>
-                                <p class="text-[10px] text-slate-500">${escapeHtml(st.paket || "")} • ${escapeHtml(st.className || "")}</p>
-                            </div>
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-600 text-white shrink-0">
-                                Soal ${qNow}/${qTot}
-                            </span>
-                        </div>
-                        <div class="w-full bg-emerald-200/70 rounded-full h-1.5 overflow-hidden">
-                            <div class="bg-emerald-600 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
-                        </div>
-                    </div>
-                `;
-            }).join("");
-        }
-
-        function startAdminLivePolling() {
-            stopAdminLivePolling();
-            syncFromGoogleSheet(false);
-            adminLivePollTimer = setInterval(() => {
-                if (isTeacherAuthenticated) {
-                    syncFromGoogleSheet(false);
-                } else {
-                    stopAdminLivePolling();
-                }
-            }, 8000);
-        }
-
-        function stopAdminLivePolling() {
-            if (adminLivePollTimer) {
-                clearInterval(adminLivePollTimer);
-                adminLivePollTimer = null;
+                console.error("Gagal mengambil pengaturan pusat dari Google Sheet:", err);
             }
         }
 
@@ -2203,7 +2080,8 @@ function handleRequest(e) {
             try {
                 localStorage.setItem(CERT_TEMPLATE_KEY, JSON.stringify(certTemplate));
                 applyOrgBrandingToPage();
-                showToast("Template sertifikat berhasil disimpan untuk seluruh siswa!");
+                pushAdminConfigToGoogleSheet();
+                showToast("Template sertifikat berhasil disimpan & disinkronkan ke Google Sheet!");
             } catch (e) {
                 showToast("Gagal menyimpan pengaturan template.");
             }
@@ -3661,6 +3539,9 @@ function handleRequest(e) {
             loadSignatureImages();
             renderPhenomenaCards();
             lucide.createIcons();
+
+            // Ambil jadwal & pengaturan sertifikat terbaru dari Google Sheet agar HP siswa selalu sinkron
+            fetchSharedConfigForStudent();
 
             // Support direct central admin URL parameter (?admin=1) without exposing button on student link
             const params = new URLSearchParams(window.location.search);
