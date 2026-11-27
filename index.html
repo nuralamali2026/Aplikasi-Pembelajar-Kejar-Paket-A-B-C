@@ -584,9 +584,12 @@
                     <div class="lg:col-span-5 space-y-3.5 bg-white/90 p-4 rounded-2xl border border-slate-200/80">
                         <!-- Ganti Logo Sertifikat -->
                         <div class="p-3 rounded-xl bg-amber-50/80 border border-amber-200/80 flex items-center justify-between gap-2">
-                            <div class="min-w-0">
-                                <span class="block text-[11px] font-extrabold uppercase text-amber-800">Logo pada Sertifikat</span>
-                                <span class="text-[11px] text-slate-600">Ganti logo lembaga di kop sertifikat</span>
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <div id="admin-logo-preview" class="w-10 h-10 rounded-lg bg-white border border-amber-200 p-1 flex items-center justify-center shrink-0 overflow-hidden"></div>
+                                <div class="min-w-0">
+                                    <span class="block text-[11px] font-extrabold uppercase text-amber-800">Logo Lembaga &amp; Sertifikat</span>
+                                    <span class="text-[11px] text-slate-600">Otomatis sinkron ke kop &amp; sertifikat</span>
+                                </div>
                             </div>
                             <input type="file" id="pkbm-logo-input" accept="image/*" class="hidden" onchange="handleLogoUpload(event)">
                             <div class="flex items-center gap-1.5 shrink-0">
@@ -991,6 +994,22 @@ function doPost(e) {
   return handleRequest(e);
 }
 
+function setConfigRow(sheet, key, val) {
+  var rows = sheet.getDataRange().getValues();
+  var found = -1;
+  for (var i = 1; i &lt; rows.length; i++) {
+    if (String(rows[i][0]) === key) {
+      found = i + 1;
+      break;
+    }
+  }
+  if (found &gt; 0) {
+    sheet.getRange(found, 1, 1, 3).setValues([[key, val, new Date().toISOString()]]);
+  } else {
+    sheet.appendRow([key, val, new Date().toISOString()]);
+  }
+}
+
 function handleRequest(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetHasil = ss.getSheetByName("Hasil_Ujian") || ss.insertSheet("Hasil_Ujian");
@@ -1015,20 +1034,15 @@ function handleRequest(e) {
   var action = body.action || params.action || "fetch";
 
   if (action === "saveConfig") {
-    var cfgJson = JSON.stringify(body.data || {});
-    var cRows = sheetConfig.getDataRange().getValues();
-    var cRow = -1;
-    for (var c = 1; c &lt; cRows.length; c++) {
-      if (String(cRows[c][0]) === "MAIN_CONFIG") {
-        cRow = c + 1;
-        break;
-      }
-    }
-    if (cRow &gt; 0) {
-      sheetConfig.getRange(cRow, 1, 1, 3).setValues([["MAIN_CONFIG", cfgJson, new Date().toISOString()]]);
-    } else {
-      sheetConfig.appendRow(["MAIN_CONFIG", cfgJson, new Date().toISOString()]);
-    }
+    var payload = body.data || {};
+    var baseCfg = {
+      schedule: payload.schedule || null,
+      certTemplate: payload.certTemplate || null
+    };
+    setConfigRow(sheetConfig, "MAIN_CONFIG", JSON.stringify(baseCfg));
+    setConfigRow(sheetConfig, "LOGO_DATA", String(payload.logoDataUrl || "").slice(0, 48000));
+    setConfigRow(sheetConfig, "SIG_PRINCIPAL", String(payload.principalSigDataUrl || "").slice(0, 48000));
+    setConfigRow(sheetConfig, "SIG_EXAMINER", String(payload.examinerSigDataUrl || "").slice(0, 48000));
     return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -1114,12 +1128,24 @@ function handleRequest(e) {
     });
   }
 
-  var sharedConfig = null;
+  var sharedConfig = {};
   var sCfg = sheetConfig.getDataRange().getValues();
   for (var n = 1; n &lt; sCfg.length; n++) {
-    if (String(sCfg[n][0]) === "MAIN_CONFIG" &amp;&amp; sCfg[n][1]) {
-      try { sharedConfig = JSON.parse(sCfg[n][1]); } catch (err) {}
-      break;
+    var kName = String(sCfg[n][0]);
+    var kVal = String(sCfg[n][1] || "");
+    if (kName === "MAIN_CONFIG" &amp;&amp; kVal) {
+      try {
+        var parsedMain = JSON.parse(kVal);
+        sharedConfig.schedule = parsedMain.schedule || null;
+        sharedConfig.certTemplate = parsedMain.certTemplate || null;
+        if (parsedMain.logoDataUrl) sharedConfig.logoDataUrl = parsedMain.logoDataUrl;
+      } catch (err) {}
+    } else if (kName === "LOGO_DATA" &amp;&amp; kVal) {
+      sharedConfig.logoDataUrl = kVal;
+    } else if (kName === "SIG_PRINCIPAL" &amp;&amp; kVal) {
+      sharedConfig.principalSigDataUrl = kVal;
+    } else if (kName === "SIG_EXAMINER" &amp;&amp; kVal) {
+      sharedConfig.examinerSigDataUrl = kVal;
     }
   }
 
@@ -1859,52 +1885,78 @@ function handleRequest(e) {
             showToast(`Jadwal ujian diperbarui: ${activeDay} (${activeSub.name})`);
         };
 
+        function buildCompactLogoForUrl(callback) {
+            if (!pkbmLogoImageObj) {
+                callback("");
+                return;
+            }
+            try {
+                const tinyCanvas = document.createElement("canvas");
+                const maxThumb = 76;
+                const ratio = Math.min(maxThumb / pkbmLogoImageObj.width, maxThumb / pkbmLogoImageObj.height, 1);
+                tinyCanvas.width = Math.max(1, Math.round(pkbmLogoImageObj.width * ratio));
+                tinyCanvas.height = Math.max(1, Math.round(pkbmLogoImageObj.height * ratio));
+                const tCtx = tinyCanvas.getContext("2d");
+                tCtx.drawImage(pkbmLogoImageObj, 0, 0, tinyCanvas.width, tinyCanvas.height);
+                const webpThumb = tinyCanvas.toDataURL("image/webp", 0.65);
+                callback(webpThumb.length <= 3200 ? webpThumb : "");
+            } catch (e) {
+                callback("");
+            }
+        }
+
         window.copyWhatsAppExamInvite = function() {
             const activeSub = getSubjectInfoById(examScheduleConfig.activeSubjectId);
             const activeDay = examScheduleConfig.activeDay || "Senin";
             const baseUrl = window.location.origin + window.location.pathname;
-            // Kemas jadwal & pengaturan sertifikat langsung ke dalam parameter URL (?cfg=...) agar HP siswa langsung berubah seketika
-            const compactCfg = {
-                s: examScheduleConfig,
-                c: certTemplate,
-                g: googleSheetWebAppUrl || ""
-            };
-            const encodedCfg = encodeBase64Unicode(JSON.stringify(compactCfg));
-            const shareParams = new URLSearchParams();
-            if (googleSheetWebAppUrl) shareParams.set("sheet", googleSheetWebAppUrl);
-            shareParams.set("cfg", encodedCfg);
-            const shareUrl = `${baseUrl}?${shareParams.toString()}`;
 
-            const jenjangList = activeSub.pakets.join(", ");
-            const waText = [
-                `*INFO EVALUASI PEMBELAJARAN*`,
-                `*${certTemplate.orgName}*`,
-                `_${certTemplate.orgSubtitle}_`,
-                ``,
-                `📅 *Jadwal:* Hari ${activeDay}`,
-                `📚 *Mata Pelajaran:* ${activeSub.name}`,
-                `🏷️ *Kelompok:* ${activeSub.group}`,
-                `🎓 *Jenjang:* ${jenjangList}`,
-                ``,
-                `Silakan klik tautan berikut untuk mengisi identitas dan mengerjakan soal evaluasi:`,
-                `${shareUrl}`,
-                ``,
-                `_Catatan: Peserta dengan nilai di atas 65 dapat langsung mengunduh Sertifikat Kelulusan ${activeSub.name} ke HP masing-masing._`
-            ].join("\n");
+            // Pastikan perubahan terbaru juga didorong ke Google Sheet saat menyalin link WA
+            pushAdminConfigToGoogleSheet(false);
 
-            const tempArea = document.createElement("textarea");
-            tempArea.value = waText;
-            tempArea.style.position = "fixed";
-            tempArea.style.left = "-9999px";
-            document.body.appendChild(tempArea);
-            tempArea.select();
-            try {
-                document.execCommand("copy");
-                showToast(`Link WA tersinkronisasi untuk mapel ${activeSub.name} (${activeDay}) berhasil disalin!`);
-            } catch (e) {
-                showToast("Gagal menyalin teks otomatis.");
-            }
-            document.body.removeChild(tempArea);
+            buildCompactLogoForUrl((logoThumb) => {
+                const compactCfg = {
+                    s: examScheduleConfig,
+                    c: certTemplate,
+                    g: googleSheetWebAppUrl || "",
+                    l: logoThumb || ""
+                };
+                const encodedCfg = encodeBase64Unicode(JSON.stringify(compactCfg));
+                const shareParams = new URLSearchParams();
+                if (googleSheetWebAppUrl) shareParams.set("sheet", googleSheetWebAppUrl);
+                shareParams.set("cfg", encodedCfg);
+                const shareUrl = `${baseUrl}?${shareParams.toString()}`;
+
+                const jenjangList = activeSub.pakets.join(", ");
+                const waText = [
+                    `*INFO EVALUASI PEMBELAJARAN*`,
+                    `*${certTemplate.orgName}*`,
+                    `_${certTemplate.orgSubtitle}_`,
+                    ``,
+                    `📅 *Jadwal:* Hari ${activeDay}`,
+                    `📚 *Mata Pelajaran:* ${activeSub.name}`,
+                    `🏷️ *Kelompok:* ${activeSub.group}`,
+                    `🎓 *Jenjang:* ${jenjangList}`,
+                    ``,
+                    `Silakan klik tautan berikut untuk mengisi identitas dan mengerjakan soal evaluasi:`,
+                    `${shareUrl}`,
+                    ``,
+                    `_Catatan: Peserta dengan nilai di atas 65 dapat langsung mengunduh Sertifikat Kelulusan ${activeSub.name} ke HP masing-masing._`
+                ].join("\n");
+
+                const tempArea = document.createElement("textarea");
+                tempArea.value = waText;
+                tempArea.style.position = "fixed";
+                tempArea.style.left = "-9999px";
+                document.body.appendChild(tempArea);
+                tempArea.select();
+                try {
+                    document.execCommand("copy");
+                    showToast(`Link WA + Logo & Jadwal (${activeSub.name}) berhasil disalin!`);
+                } catch (e) {
+                    showToast("Gagal menyalin teks otomatis.");
+                }
+                document.body.removeChild(tempArea);
+            });
         };
 
         window.exportConfiguredHtmlFile = function() {
@@ -1994,6 +2046,10 @@ function handleRequest(e) {
                 if (parsed.c) {
                     certTemplate = { ...DEFAULT_CERT_TEMPLATE, ...parsed.c };
                     localStorage.setItem(CERT_TEMPLATE_KEY, JSON.stringify(certTemplate));
+                }
+                if (parsed.l && typeof parsed.l === "string" && parsed.l.startsWith("data:image/")) {
+                    pkbmLogoDataUrl = parsed.l;
+                    localStorage.setItem(LOGO_STORAGE_KEY, parsed.l);
                 }
                 return true;
             } catch (e) {
@@ -2334,8 +2390,8 @@ function handleRequest(e) {
             reader.onload = function(e) {
                 const img = new Image();
                 img.onload = function() {
-                    // Compress & resize via offscreen canvas (max 300x300 px) to keep localStorage lightweight
-                    const maxDim = 300;
+                    // Compress & resize via offscreen canvas (max 180x180 px) so it fits cleanly inside Google Sheet cell (< 25 KB)
+                    const maxDim = 180;
                     let targetW = img.width;
                     let targetH = img.height;
 
@@ -2356,16 +2412,19 @@ function handleRequest(e) {
                     offCtx.clearRect(0, 0, targetW, targetH);
                     offCtx.drawImage(img, 0, 0, targetW, targetH);
 
-                    // Export as PNG (preserves transparency)
-                    const compressedDataUrl = offCanvas.toDataURL("image/png", 0.88);
+                    // Export as PNG (preserves transparency) and fallback to WebP if > 35000 chars
+                    let compressedDataUrl = offCanvas.toDataURL("image/png");
+                    if (compressedDataUrl.length > 35000) {
+                        compressedDataUrl = offCanvas.toDataURL("image/webp", 0.8);
+                    }
                     try {
                         localStorage.setItem(LOGO_STORAGE_KEY, compressedDataUrl);
                         pkbmLogoDataUrl = compressedDataUrl;
                         preloadLogoImage(compressedDataUrl, () => {
                             applyLogoToAllSlots();
                             if (isTeacherAuthenticated) renderAdminSampleCertificate();
-                            pushAdminConfigToGoogleSheet();
-                            showToast("Logo PKBM Kartika Bhakti berhasil diperbarui & disinkronkan!");
+                            pushAdminConfigToGoogleSheet(true);
+                            showToast("Logo PKBM berhasil diperbarui & dikirim ke Google Sheet!");
                         });
                     } catch (storageErr) {
                         console.error("Storage penuh:", storageErr);
@@ -3427,6 +3486,8 @@ function handleRequest(e) {
             if (!isTeacherAuthenticated) return;
 
             updateGoogleSheetBadgeUI();
+            applyLogoToAllSlots();
+            updateSignatureButtonsUI();
             populateAdminSubjectSelectors();
             syncCertTemplateToUI();
             renderAdminSampleCertificate();
